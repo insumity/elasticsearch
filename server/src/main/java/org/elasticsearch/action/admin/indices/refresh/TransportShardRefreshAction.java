@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.admin.indices.refresh;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionResponse;
@@ -16,7 +17,6 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.replication.BasicReplicationRequest;
 import org.elasticsearch.action.support.replication.BroadcastRequestSplitHelper;
-import org.elasticsearch.action.support.replication.ReplicationOperation;
 import org.elasticsearch.action.support.replication.ReplicationResponse;
 import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.cluster.action.shard.ShardStateAction;
@@ -27,6 +27,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
@@ -37,6 +38,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.Executor;
 
@@ -109,7 +111,8 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
             ShardRefreshReplicaRequest replicaRequest = new ShardRefreshReplicaRequest(shardRequest.shardId(), refreshResult);
             replicaRequest.setParentTask(shardRequest.getParentTask());
             logger.trace("{} refresh request executed on primary", primary.shardId());
-            return new PrimaryResult<>(replicaRequest, new ReplicationResponse());
+            final IndexShardRoutingTable routingTable = primary.getReplicationGroup().getRoutingTable();
+            return new UnpromotableRefreshPrimaryResult(replicaRequest, new ReplicationResponse(), routingTable, refreshResult);
         }));
     }
 
@@ -148,27 +151,48 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
         }));
     }
 
-    @Override
-    protected ReplicationOperation.Replicas<ShardRefreshReplicaRequest> newReplicasProxy() {
-        return new UnpromotableReplicasRefreshProxy();
-    }
+    // refreshes the search shards after the primary permit is released, so that waiting for them does not hold up a primary relocation
+    private class UnpromotableRefreshPrimaryResult extends PrimaryResult<ShardRefreshReplicaRequest, ReplicationResponse> {
+        private final IndexShardRoutingTable routingTable;
+        private final Engine.RefreshResult refreshResult;
 
-    protected class UnpromotableReplicasRefreshProxy extends ReplicasProxy {
+        UnpromotableRefreshPrimaryResult(
+            ShardRefreshReplicaRequest replicaRequest,
+            ReplicationResponse response,
+            IndexShardRoutingTable routingTable,
+            Engine.RefreshResult refreshResult
+        ) {
+            super(replicaRequest, response);
+            this.routingTable = routingTable;
+            this.refreshResult = refreshResult;
+        }
 
         @Override
-        public void onPrimaryOperationComplete(
-            ShardRefreshReplicaRequest replicaRequest,
-            IndexShardRoutingTable indexShardRoutingTable,
-            ActionListener<Void> listener
-        ) {
-            var primaryTerm = replicaRequest.primaryRefreshResult.primaryTerm();
-            var generation = replicaRequest.primaryRefreshResult.generation();
-
+        public void runAfterPrimaryPermitReleased(ActionListener<Void> listener) {
             transportService.sendRequest(
                 transportService.getLocalNode(),
                 TransportUnpromotableShardRefreshAction.NAME,
-                new UnpromotableShardRefreshRequest(indexShardRoutingTable, primaryTerm, generation, false),
-                new ActionListenerResponseHandler<>(listener.safeMap(r -> null), in -> ActionResponse.Empty.INSTANCE, refreshExecutor)
+                new UnpromotableShardRefreshRequest(routingTable, refreshResult.primaryTerm(), refreshResult.generation(), false),
+                new ActionListenerResponseHandler<>(ActionListener.wrap(r -> listener.onResponse(null), e -> {
+                    addShardFailure(e);
+                    listener.onResponse(null);
+                }), in -> ActionResponse.Empty.INSTANCE, refreshExecutor)
+            );
+        }
+
+        // report the failed search shard as one more failed copy in the shard info, which `ReplicationOperation` has already set
+        private void addShardFailure(Exception e) {
+            final var shardInfo = replicationResponse.getShardInfo();
+            final var failures = Arrays.copyOf(shardInfo.getFailures(), shardInfo.getFailures().length + 1);
+            failures[failures.length - 1] = new ReplicationResponse.ShardInfo.Failure(
+                routingTable.shardId(),
+                null,
+                e,
+                ExceptionsHelper.status(e),
+                false
+            );
+            replicationResponse.setShardInfo(
+                ReplicationResponse.ShardInfo.of(shardInfo.getTotal() + 1, shardInfo.getSuccessful(), failures)
             );
         }
     }
